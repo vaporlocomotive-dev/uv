@@ -3,7 +3,7 @@ use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
 use indoc::{formatdoc, indoc};
 use serde_json::json;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use uv_static::EnvVars;
@@ -3089,6 +3089,238 @@ async fn audit_sarif_project_artifact_uri() -> Result<()> {
       "packages/project/uv.lock"
     ]
     "#);
+
+    Ok(())
+}
+
+/// Non-registry sources (directory, editable, path, Git, direct URL) are skipped
+/// during auditing so packages sharing a PyPI name do not trigger false matches,
+/// while registry dependencies reachable through them are still audited.
+#[tokio::test]
+async fn audit_skips_local_and_non_registry_packages() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let server = MockServer::start().await;
+    let index_url = format!("{}/simple", server.uri());
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "numpy",
+            "pandas",
+            "scipy",
+            "requests",
+            "urllib3",
+        ]
+    "#})?;
+    context.temp_dir.child("uv.lock").write_str(&formatdoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "iniconfig"
+        version = "2.0.0"
+        source = {{ registry = "{index_url}" }}
+
+        [[package]]
+        name = "numpy"
+        version = "1.0.0"
+        source = {{ directory = "local-numpy" }}
+        dependencies = [
+            {{ name = "iniconfig" }},
+        ]
+
+        [[package]]
+        name = "pandas"
+        version = "1.0.0"
+        source = {{ editable = "local-pandas" }}
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [
+            {{ name = "numpy" }},
+            {{ name = "pandas" }},
+            {{ name = "requests" }},
+            {{ name = "scipy" }},
+            {{ name = "urllib3" }},
+        ]
+
+        [[package]]
+        name = "requests"
+        version = "1.0.0"
+        source = {{ git = "https://github.com/example/requests.git?rev=0123456789abcdef0123456789abcdef01234567#0123456789abcdef0123456789abcdef01234567" }}
+
+        [[package]]
+        name = "scipy"
+        version = "1.0.0"
+        source = {{ path = "dist/scipy-1.0.0-py3-none-any.whl" }}
+
+        [[package]]
+        name = "urllib3"
+        version = "1.0.0"
+        source = {{ url = "https://example.com/urllib3-1.0.0-py3-none-any.whl" }}
+    "#})?;
+
+    Mock::given(method("GET"))
+        .and(path("/simple/iniconfig/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            json!({ "files": [] }).to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .and(body_json(json!({
+            "queries": [
+                {
+                    "package": { "name": "iniconfig", "ecosystem": "PyPI" },
+                    "version": "2.0.0",
+                }
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "vulns": [] }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context
+        .audit()
+        .arg("--frozen")
+        .arg("--preview-features")
+        .arg("audit")
+        .arg("--service-url")
+        .arg(server.uri()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Found no known vulnerabilities and no adverse project statuses in 1 package
+    ");
+
+    Ok(())
+}
+
+/// A local package sharing a name and version with a registry package under
+/// another marker must not suppress auditing of the registry package.
+#[tokio::test]
+async fn audit_registry_and_local_same_name_version() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let server = MockServer::start().await;
+    let index_url = format!("{}/simple", server.uri());
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "numpy; sys_platform == 'win32'",
+            "numpy==1.0.0; sys_platform != 'win32'",
+        ]
+    "#})?;
+    context.temp_dir.child("uv.lock").write_str(&formatdoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        resolution-markers = [
+            "sys_platform == 'win32'",
+            "sys_platform != 'win32'",
+        ]
+
+        [[package]]
+        name = "numpy"
+        version = "1.0.0"
+        source = {{ directory = "local-numpy" }}
+        resolution-markers = ["sys_platform == 'win32'"]
+
+        [[package]]
+        name = "numpy"
+        version = "1.0.0"
+        source = {{ registry = "{index_url}" }}
+        resolution-markers = ["sys_platform != 'win32'"]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [
+            {{ name = "numpy", version = "1.0.0", source = {{ directory = "local-numpy" }}, marker = "sys_platform == 'win32'" }},
+            {{ name = "numpy", version = "1.0.0", source = {{ registry = "{index_url}" }}, marker = "sys_platform != 'win32'" }},
+        ]
+    "#})?;
+
+    Mock::given(method("GET"))
+        .and(path("/simple/numpy/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            json!({ "files": [] }).to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .and(body_json(json!({
+            "queries": [
+                {
+                    "package": { "name": "numpy", "ecosystem": "PyPI" },
+                    "version": "1.0.0",
+                }
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "vulns": [{ "id": "PYSEC-2023-0001" }] }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/vulns/PYSEC-2023-0001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "PYSEC-2023-0001",
+            "modified": "2026-01-01T00:00:00Z",
+            "summary": "A test vulnerability in numpy"
+        })))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context
+        .audit()
+        .arg("--frozen")
+        .arg("--preview-features")
+        .arg("audit")
+        .arg("--service-url")
+        .arg(server.uri()), @"
+    exit_code: 1 (failure)
+    ----- stdout -----
+
+    Vulnerabilities:
+
+    numpy 1.0.0 has 1 known vulnerability:
+
+    - PYSEC-2023-0001: A test vulnerability in numpy
+
+      No fix versions available
+
+      Advisory information: https://osv.dev/vulnerability/PYSEC-2023-0001
+
+
+    ----- stderr -----
+    Found 1 known vulnerability and no adverse project statuses in 1 package
+    ");
 
     Ok(())
 }

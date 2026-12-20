@@ -21,7 +21,7 @@ use uv_configuration::{
 };
 use uv_distribution_types::{IndexCapabilities, IndexLocations, IndexUrl};
 use uv_fs::{CWD, find_git_repository_root, relative_to};
-use uv_lock::Lock;
+use uv_lock::{Lock, Package};
 use uv_redacted::SafeUrl;
 use uv_warnings::warn_user;
 
@@ -54,7 +54,9 @@ pub async fn audit_lock(
     ignore: &[VulnerabilityID],
     ignore_until_fixed: &[VulnerabilityID],
 ) -> Result<AuditOutcome> {
-    let auditable = lock.auditable(extras, groups, |_| true);
+    // Only registry and flat index packages can be matched by name and version
+    // against external vulnerability databases.
+    let auditable = lock.auditable(extras, groups, Package::is_from_registry);
     let mut projects = auditable.projects(root)?;
 
     // Flat indexes lack PEP 792 metadata, so skip them for project status checks. Still

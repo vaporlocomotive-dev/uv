@@ -7212,6 +7212,11 @@ pub struct Package {
 }
 
 impl Package {
+    /// Returns `true` if the package is hosted on a registry or `--find-links` index.
+    pub fn is_from_registry(&self) -> bool {
+        self.id.source.is_registry()
+    }
+
     pub fn is_from_pypi_registry(&self) -> bool {
         self.id.source.is_pypi_registry()
     }
@@ -8524,6 +8529,19 @@ impl Source {
                 lfs: git_dist.git.lfs(),
             },
         )
+    }
+
+    /// Returns `true` if the source is a registry or `--find-links` index.
+    fn is_registry(&self) -> bool {
+        match self {
+            Self::Registry(_) => true,
+            Self::Git(..)
+            | Self::Direct(..)
+            | Self::Path(_)
+            | Self::Directory(_)
+            | Self::Editable(_)
+            | Self::Virtual(_) => false,
+        }
     }
 
     /// Returns `true` if the source is a registry entry pointing at PyPI (`https://pypi.org/simple`).
